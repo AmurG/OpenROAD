@@ -13,6 +13,7 @@
 
 #include "Objects.h"
 #include "Padding.h"
+#include "network.h"
 #include "dpl/Opendp.h"
 #include "odb/dbShape.h"
 #include "odb/dbTransform.h"
@@ -720,6 +721,94 @@ bool Grid::isMultiHeight(dbMaster* master) const
 DbuY Grid::rowHeight(GridY index)
 {
   return row_index_to_pixel_height_.at(index.v);
+}
+
+void Grid::computePowerDensityMap(Network* network, float area_weight, float pin_weight)
+{
+  // Get grid dimensions
+  const int grid_size = row_count_.v * row_site_count_.v;
+  
+  if (grid_size == 0) {
+    return; // No grid to work with
+  }
+  
+  // Initialize temporary vectors for area and pin density accumulation
+  std::vector<float> total_area(grid_size, 0.0f);
+  std::vector<float> total_pins(grid_size, 0.0f);
+  
+  // Iterate through all movable nodes in the network
+  for (const auto& node_ptr : network->getNodes()) {
+    Node* node = node_ptr.get();
+    if (!node || node->isFixed() || node->getType() != Node::Type::CELL) {
+      continue; // Skip fixed cells and non-standard cells
+    }
+    
+    const float cell_area = static_cast<float>(node->getWidth().v * node->getHeight().v);
+    const int num_pins = node->getNumPins();
+    
+    // Count pixels covered by this cell first
+    int cell_pixel_count = 0;
+    GridRect cell_grid = gridCovering(node);
+    
+    for (GridY y = cell_grid.ylo; y < cell_grid.yhi; y++) {
+      for (GridX x = cell_grid.xlo; x < cell_grid.xhi; x++) {
+        Pixel* pixel = gridPixel(x, y);
+        if (pixel && pixel->is_valid) {
+          cell_pixel_count++;
+        }
+      }
+    }
+    
+    if (cell_pixel_count == 0) {
+      continue; // Cell doesn't cover any valid pixels
+    }
+    
+    // Distribute cell's contribution across its pixels
+    const float area_per_pixel = cell_area / static_cast<float>(cell_pixel_count);
+    const float pins_per_pixel = static_cast<float>(num_pins) / static_cast<float>(cell_pixel_count);
+    
+    for (GridY y = cell_grid.ylo; y < cell_grid.yhi; y++) {
+      for (GridX x = cell_grid.xlo; x < cell_grid.xhi; x++) {
+        Pixel* pixel = gridPixel(x, y);
+        if (pixel && pixel->is_valid) {
+          const int pixel_idx = y.v * row_site_count_.v + x.v;
+          if (pixel_idx >= 0 && pixel_idx < grid_size) {
+            total_area[pixel_idx] += area_per_pixel;
+            total_pins[pixel_idx] += pins_per_pixel;
+          }
+        }
+      }
+    }
+  }
+  
+  // Find maximum values for normalization
+  float max_area = *std::max_element(total_area.begin(), total_area.end());
+  float max_pins = *std::max_element(total_pins.begin(), total_pins.end());
+  
+  // Avoid division by zero
+  if (max_area == 0.0f) max_area = 1.0f;
+  if (max_pins == 0.0f) max_pins = 1.0f;
+  
+  // Initialize power density map
+  power_density_.resize(grid_size);
+  
+  // Calculate weighted power density for each pixel
+  for (int i = 0; i < grid_size; i++) {
+    const float normalized_area = total_area[i] / max_area;
+    const float normalized_pins = total_pins[i] / max_pins;
+    power_density_[i] = area_weight * normalized_area + pin_weight * normalized_pins;
+  }
+  
+  // Final normalization of power density to [0, 1] range
+  float max_power_density = *std::max_element(power_density_.begin(), power_density_.end());
+  if (max_power_density > 0.0f) {
+    for (float& density : power_density_) {
+      density /= max_power_density;
+    }
+  }
+  
+  logger_->info(DPL, 900, "Computed power density map with {} pixels (area_weight={:.1f}, pin_weight={:.1f})", 
+                grid_size, area_weight, pin_weight);
 }
 
 }  // namespace dpl

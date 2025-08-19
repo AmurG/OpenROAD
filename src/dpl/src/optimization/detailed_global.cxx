@@ -60,7 +60,7 @@ void DetailedGlobalSwap::run(DetailedMgr* mgrPtr, const std::string& command)
 void DetailedGlobalSwap::run(DetailedMgr* mgrPtr,
                              std::vector<std::string>& args)
 {
-  // Given the arguments, figure out which routine to run to do the reordering.
+  // Two-pass budget-constrained power-aware optimization using Journal-based state management
 
   mgr_ = mgrPtr;
   arch_ = mgr_->getArchitecture();
@@ -78,51 +78,90 @@ void DetailedGlobalSwap::run(DetailedMgr* mgrPtr,
   passes = std::max(passes, 1);
   tol = std::max(tol, 0.01);
 
-  int64_t last_hpwl, curr_hpwl, init_hpwl;
   uint64_t hpwl_x, hpwl_y;
-
-  curr_hpwl = Utility::hpwl(network_, hpwl_x, hpwl_y);
-  init_hpwl = curr_hpwl;
+  int64_t init_hpwl = Utility::hpwl(network_, hpwl_x, hpwl_y);
   if (init_hpwl == 0) {
     return;
   }
+
+  mgr_->getLogger()->info(DPL, 906, "Starting two-pass power-aware global swap optimization");
+
+  // PASS 1: HPWL Profiling Pass
+  mgr_->getLogger()->info(DPL, 907, "Pass 1: HPWL profiling to determine budget");
+  
+  // Clear journal to ensure clean state tracking for profiling pass
+  mgr_->getJournal().clear();
+  
+  is_profiling_pass_ = true;
+  power_weight_ = 0.0;  // Pure HPWL optimization
+  
+  int64_t last_hpwl, curr_hpwl = init_hpwl;
   for (int p = 1; p <= passes; p++) {
     last_hpwl = curr_hpwl;
-
-    // XXX: Actually, global swapping is nothing more than random
-    // greedy improvement in which the move generating is done
-    // using this object to generate a target which is the optimal
-    // region for each candidate cell.
     globalSwap();
-
     curr_hpwl = Utility::hpwl(network_, hpwl_x, hpwl_y);
-
-    mgr_->getLogger()->info(DPL,
-                            306,
-                            "Pass {:3d} of global swaps; hpwl is {:.6e}.",
-                            p,
-                            (double) curr_hpwl);
-
-    if (last_hpwl == 0
-        || std::abs(curr_hpwl - last_hpwl) / (double) last_hpwl <= tol) {
+    
+    mgr_->getLogger()->info(DPL, 316, "Profiling pass {:d}; hpwl is {:.6e}.", p, (double) curr_hpwl);
+    
+    if (last_hpwl == 0 || std::abs(curr_hpwl - last_hpwl) / (double) last_hpwl <= tol) {
       break;
     }
   }
-  double curr_imp = (((init_hpwl - curr_hpwl) / (double) init_hpwl) * 100.);
-  mgr_->getLogger()->info(DPL,
-                          307,
-                          "End of global swaps; objective is {:.6e}, "
-                          "improvement is {:.2f} percent.",
-                          (double) curr_hpwl,
-                          curr_imp);
+  
+  // Calculate budget: allow 10% degradation from optimal HPWL
+  double optimal_hpwl = curr_hpwl;
+  budget_hpwl_ = optimal_hpwl * 1.10;
+  
+  mgr_->getLogger()->info(DPL, 908, 
+                         "Profiling complete. Optimal HPWL={:.2f}, Budget HPWL={:.2f} (+10%)", 
+                         optimal_hpwl, budget_hpwl_);
+
+  // Restore initial state using Journal's built-in undo mechanism
+  mgr_->getLogger()->info(DPL, 917, "Undoing {} profiling moves to restore initial state", mgr_->getJournal().size());
+  mgr_->getJournal().undo();
+  mgr_->getJournal().clear();  // Clear journal for second pass
+  
+  // PASS 2: Budget-Constrained Power Optimization Pass
+  mgr_->getLogger()->info(DPL, 909, "Pass 2: Budget-constrained power optimization");
+  is_profiling_pass_ = false;
+  
+  // Re-compute power density map to ensure it's synchronized with restored placement
+  const float area_weight = 0.4f;
+  const float pin_weight = 0.6f;
+  mgr_->getGrid()->computePowerDensityMap(network_, area_weight, pin_weight);
+  mgr_->getLogger()->info(DPL, 918, "Re-computed power density map after state restoration");
+  
+  // Calculate adaptive power weight for this pass
+  power_weight_ = calculateAdaptivePowerWeight();
+  
+  curr_hpwl = Utility::hpwl(network_, hpwl_x, hpwl_y);
+  for (int p = 1; p <= passes; p++) {
+    last_hpwl = curr_hpwl;
+    globalSwap();
+    curr_hpwl = Utility::hpwl(network_, hpwl_x, hpwl_y);
+    
+    mgr_->getLogger()->info(DPL, 331, "Power optimization pass {:d}; hpwl is {:.6e}.", p, (double) curr_hpwl);
+    
+    if (last_hpwl == 0 || std::abs(curr_hpwl - last_hpwl) / (double) last_hpwl <= tol) {
+      break;
+    }
+  }
+  
+  // Final reporting
+  double final_improvement = (((init_hpwl - curr_hpwl) / (double) init_hpwl) * 100.);
+  double budget_utilization = ((curr_hpwl - optimal_hpwl) / (budget_hpwl_ - optimal_hpwl)) * 100.0;
+  
+  mgr_->getLogger()->info(DPL, 910,
+                          "Two-pass optimization complete: "
+                          "final HPWL={:.6e}, improvement={:.2f}%, budget utilization={:.1f}%",
+                          (double) curr_hpwl, final_improvement, budget_utilization);
 }
 
 //////////////////////////////////////////////////////////////////////////////
 //////////////////////////////////////////////////////////////////////////////
 void DetailedGlobalSwap::globalSwap()
 {
-  // Nothing for than random greedy improvement with only a hpwl objective
-  // and done such that every candidate cell is considered once!!!
+  // Two-pass budget-constrained global swap: profiling pass or power optimization pass
 
   traversal_ = 0;
   edgeMask_.resize(network_->getNumEdges());
@@ -139,18 +178,88 @@ void DetailedGlobalSwap::globalSwap()
   hpwlObj.init(mgr_, nullptr);  // Ignore orientation.
 
   double currHpwl = hpwlObj.curr();
-  double nextHpwl = 0.;
+  const double initHpwl = currHpwl;
+  
+  // Determine budget constraint based on pass type
+  double maxAllowedHpwl;
+  if (is_profiling_pass_) {
+    // In profiling pass: use generous budget for pure HPWL optimization
+    maxAllowedHpwl = initHpwl * 2.0;  // Allow large changes during profiling
+    mgr_->getLogger()->info(DPL, 914, 
+                           "Profiling pass: initial HPWL={:.2f}, generous budget={:.2f}", 
+                           initHpwl, maxAllowedHpwl);
+  } else {
+    // In power optimization pass: use strict budget from profiling
+    maxAllowedHpwl = budget_hpwl_;
+    mgr_->getLogger()->info(DPL, 915, 
+                           "Power optimization pass: initial HPWL={:.2f}, budget={:.2f} (from profiling)", 
+                           initHpwl, maxAllowedHpwl);
+  }
+  
   // Consider each candidate cell once.
   for (auto ndi : candidates) {
     if (!generate(ndi)) {
       continue;
     }
 
-    double delta = hpwlObj.delta(mgr_->getJournal());
+    // Calculate HPWL delta
+    double hpwl_delta = hpwlObj.delta(mgr_->getJournal());
+    double nextHpwl = currHpwl - hpwl_delta;  // Projected HPWL after this move
 
-    nextHpwl = currHpwl - delta;  // -delta is +ve is less.
-
-    if (nextHpwl <= currHpwl) {
+    // Calculate power density improvement (only relevant in second pass)
+    double power_improvement = 0.0;
+    if (!is_profiling_pass_) {  // Only calculate power improvement in second pass
+      const auto& journal = mgr_->getJournal();
+      if (!journal.empty()) {
+        for (const auto& action_ptr : journal) {
+          // Only handle MoveCellAction types
+          if (action_ptr->typeId() != JournalActionTypeEnum::MOVE_CELL) {
+            continue;
+          }
+          
+          const MoveCellAction* move_action = static_cast<const MoveCellAction*>(action_ptr.get());
+          Node* moved_cell = move_action->getNode();
+          if (!moved_cell || moved_cell->getId() >= power_contribution_.size()) {
+            continue;
+          }
+          
+          // Get original and new grid coordinates
+          const auto* grid = mgr_->getGrid();
+          const GridX orig_grid_x = grid->gridX(move_action->getOrigLeft());
+          const GridY orig_grid_y = grid->gridSnapDownY(move_action->getOrigBottom());
+          const GridX new_grid_x = grid->gridX(move_action->getNewLeft());
+          const GridY new_grid_y = grid->gridSnapDownY(move_action->getNewBottom());
+          
+          // Calculate pixel indices (row-major order)
+          const int row_site_count = grid->getRowSiteCount().v;
+          const int orig_pixel_idx = orig_grid_y.v * row_site_count + orig_grid_x.v;
+          const int new_pixel_idx = new_grid_y.v * row_site_count + new_grid_x.v;
+          
+          // Get power densities at original and new locations
+          const float orig_power_density = grid->getPowerDensity(orig_pixel_idx);
+          const float new_power_density = grid->getPowerDensity(new_pixel_idx);
+          
+          // Get pre-calculated power contribution for this cell
+          const double cell_power_contrib = power_contribution_[moved_cell->getId()];
+          
+          // Calculate power improvement: moving from high density to low density is good
+          power_improvement += (orig_power_density - new_power_density) * cell_power_contrib;
+        }
+      }
+    }
+    
+    // Hybrid acceptance criteria: budget constraint + combined objective
+    if (nextHpwl > maxAllowedHpwl) {
+      // Hard constraint violated: reject move regardless of other benefits
+      mgr_->rejectMove();
+      continue;
+    }
+    
+    // Within budget: evaluate combined profit
+    double combined_profit = hpwl_delta + power_weight_ * power_improvement;
+    
+    if (combined_profit > 0) {
+      // Accept: move is profitable and within budget
       hpwlObj.accept();
       mgr_->acceptMove();
       currHpwl = nextHpwl;
@@ -158,6 +267,13 @@ void DetailedGlobalSwap::globalSwap()
       mgr_->rejectMove();
     }
   }
+  
+  // Report final statistics
+  const double finalDegradation = ((currHpwl - initHpwl) / initHpwl) * 100.0;
+  const char* pass_name = is_profiling_pass_ ? "Profiling" : "Power optimization";
+  mgr_->getLogger()->info(DPL, 916, 
+                         "{} pass complete: final HPWL={:.2f}, change={:.1f}%", 
+                         pass_name, currHpwl, finalDegradation);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -371,6 +487,29 @@ void DetailedGlobalSwap::init(DetailedMgr* mgr)
   traversal_ = 0;
   edgeMask_.resize(network_->getNumEdges());
   std::fill(edgeMask_.begin(), edgeMask_.end(), 0);
+
+  // Power-density-aware placement initialization
+  const float area_weight = 0.4f;
+  const float pin_weight = 0.6f;
+  
+  // Compute power density map
+  mgr_->getGrid()->computePowerDensityMap(network_, area_weight, pin_weight);
+  
+  // Pre-calculate power contributions for all cells
+  power_contribution_.resize(network_->getNumNodes());
+  for (const auto& node_ptr : network_->getNodes()) {
+    Node* node = node_ptr.get();
+    if (node && node->getType() == Node::Type::CELL) {
+      const double cell_area = static_cast<double>(node->getWidth().v * node->getHeight().v);
+      const double num_pins = static_cast<double>(node->getNumPins());
+      power_contribution_[node->getId()] = area_weight * cell_area + pin_weight * num_pins;
+    }
+  }
+  
+  // Calculate adaptive power weight by sampling typical HPWL deltas and power improvements
+  power_weight_ = calculateAdaptivePowerWeight();
+  
+  mgr_->getLogger()->info(DPL, 901, "Initialized power-aware global swap with adaptive power_weight={:.3f}", power_weight_);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -387,6 +526,117 @@ bool DetailedGlobalSwap::generate(DetailedMgr* mgr,
   Node* ndi = candidates[mgr_->getRandom(candidates.size())];
 
   return generate(ndi);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+////////////////////////////////////////////////////////////////////////////////
+double DetailedGlobalSwap::calculateAdaptivePowerWeight()
+{
+  const int num_samples = 150;  // Number of random swaps to sample
+  const double user_knob = 0.9;  // Tuning parameter: how much to prioritize power over HPWL (increased for more aggressive trade-off)
+  
+  // Get candidate cells for sampling
+  std::vector<Node*> candidates = mgr_->getSingleHeightCells();
+  if (candidates.size() < 2) {
+    // Fallback to a reasonable default if insufficient cells
+    return 1.0 * mgr_->getGrid()->getSiteWidth().v;
+  }
+  
+  // Create temporary HPWL objective for sampling
+  DetailedHPWL hpwlObj(network_);
+  hpwlObj.init(mgr_, nullptr);
+  
+  double total_hpwl_delta = 0.0;
+  double total_power_improvement = 0.0;
+  int valid_samples = 0;
+  
+  // Sample random swaps to estimate typical deltas
+  for (int i = 0; i < num_samples && i < candidates.size(); i++) {
+    // Pick a random candidate cell
+    Node* cell_a = candidates[mgr_->getRandom(candidates.size())];
+    
+    // Try to generate a move/swap for this cell
+    if (!generate(cell_a)) {
+      continue;  // Skip if no valid move found
+    }
+    
+    // Calculate HPWL delta
+    double hpwl_delta = hpwlObj.delta(mgr_->getJournal());
+    
+    // Calculate power improvement
+    double power_improvement = 0.0;
+    const auto& journal = mgr_->getJournal();
+    if (!journal.empty()) {
+      for (const auto& action_ptr : journal) {
+        if (action_ptr->typeId() != JournalActionTypeEnum::MOVE_CELL) {
+          continue;
+        }
+        
+        const MoveCellAction* move_action = static_cast<const MoveCellAction*>(action_ptr.get());
+        Node* moved_cell = move_action->getNode();
+        if (!moved_cell || moved_cell->getId() >= power_contribution_.size()) {
+          continue;
+        }
+        
+        // Get grid coordinates
+        const auto* grid = mgr_->getGrid();
+        const GridX orig_grid_x = grid->gridX(move_action->getOrigLeft());
+        const GridY orig_grid_y = grid->gridSnapDownY(move_action->getOrigBottom());
+        const GridX new_grid_x = grid->gridX(move_action->getNewLeft());
+        const GridY new_grid_y = grid->gridSnapDownY(move_action->getNewBottom());
+        
+        // Calculate pixel indices
+        const int row_site_count = grid->getRowSiteCount().v;
+        const int orig_pixel_idx = orig_grid_y.v * row_site_count + orig_grid_x.v;
+        const int new_pixel_idx = new_grid_y.v * row_site_count + new_grid_x.v;
+        
+        // Get power densities
+        const float orig_power_density = grid->getPowerDensity(orig_pixel_idx);
+        const float new_power_density = grid->getPowerDensity(new_pixel_idx);
+        
+        // Get cell power contribution
+        const double cell_power_contrib = power_contribution_[moved_cell->getId()];
+        
+        // Calculate power improvement
+        power_improvement += (orig_power_density - new_power_density) * cell_power_contrib;
+      }
+    }
+    
+    // Accumulate magnitudes (we care about the scale, not the sign)
+    total_hpwl_delta += std::abs(hpwl_delta);
+    total_power_improvement += std::abs(power_improvement);
+    valid_samples++;
+    
+    // Always reject the sample move to keep the design unchanged
+    mgr_->rejectMove();
+  }
+  
+  if (valid_samples == 0) {
+    // Fallback if no valid samples
+    mgr_->getLogger()->warn(DPL, 902, "No valid samples for adaptive power weight calculation, using fallback");
+    return 1.0 * mgr_->getGrid()->getSiteWidth().v;
+  }
+  
+  // Calculate averages
+  double avg_hpwl_delta = total_hpwl_delta / valid_samples;
+  double avg_power_improvement = total_power_improvement / valid_samples;
+  
+  // Calculate adaptive weight
+  double adaptive_weight;
+  if (avg_power_improvement > 0) {
+    // Scale power improvement to be comparable to HPWL, then apply user knob
+    adaptive_weight = (avg_hpwl_delta / avg_power_improvement) * user_knob;
+  } else {
+    // Fallback if power improvement is negligible
+    adaptive_weight = 0.5 * mgr_->getGrid()->getSiteWidth().v;
+  }
+  
+  mgr_->getLogger()->info(DPL, 903, 
+                         "Adaptive power weight: avg_hpwl_delta={:.2f}, avg_power_improvement={:.6f}, "
+                         "samples={}, weight={:.3f} (user_knob={:.1f})", 
+                         avg_hpwl_delta, avg_power_improvement, valid_samples, adaptive_weight, user_knob);
+  
+  return adaptive_weight;
 }
 
 ////////////////////////////////////////////////////////////////////////////////

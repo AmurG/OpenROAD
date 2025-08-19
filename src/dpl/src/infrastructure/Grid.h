@@ -146,6 +146,12 @@ class Grid
 
   bool isMultiHeight(dbMaster* master) const;
 
+  // Power-density-aware placement support
+  void computePowerDensityMap(Network* network, float area_weight, float pin_weight);
+  float getPowerDensity(int pixel_idx) const { 
+    return (pixel_idx >= 0 && pixel_idx < power_density_.size()) ? power_density_[pixel_idx] : 0.0f; 
+  }
+
  private:
   void markHopeless(dbBlock* block,
                     int max_displacement_x,
@@ -173,6 +179,9 @@ class Grid
 
   GridY row_count_{0};
   GridX row_site_count_{0};
+
+  // Power density map for power-aware placement
+  std::vector<float> power_density_;
 };
 
 }  // namespace dpl
