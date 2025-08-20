@@ -148,6 +148,7 @@ class Grid
 
   // Power-density-aware placement support
   void computePowerDensityMap(Network* network, float area_weight, float pin_weight);
+  void updatePowerDensity(Node* node, DbuX x, DbuY y, bool add);
   float getPowerDensity(int pixel_idx) const { 
     return (pixel_idx >= 0 && pixel_idx < power_density_.size()) ? power_density_[pixel_idx] : 0.0f; 
   }
@@ -159,6 +160,7 @@ class Grid
   void markBlocked(dbBlock* block);
   void visitDbRows(dbBlock* block,
                    const std::function<void(odb::dbRow*)>& func) const;
+  void normalizeAndUpdatePowerDensity();  // Helper for power density normalization
 
   using Pixels = std::vector<std::vector<Pixel>>;
   Logger* logger_ = nullptr;
@@ -182,6 +184,10 @@ class Grid
 
   // Power density map for power-aware placement
   std::vector<float> power_density_;
+  std::vector<float> total_area_;      // Raw area data for incremental updates
+  std::vector<float> total_pins_;      // Raw pin data for incremental updates
+  float area_weight_;                  // Stored for incremental updates
+  float pin_weight_;                   // Stored for incremental updates
 };
 
 }  // namespace dpl

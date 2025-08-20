@@ -84,6 +84,14 @@ void DetailedGlobalSwap::run(DetailedMgr* mgrPtr,
     return;
   }
 
+  // Store original displacement limits for restoration later
+  int orig_disp_x, orig_disp_y;
+  mgr_->getMaxDisplacement(orig_disp_x, orig_disp_y);
+  
+  // Get chip dimensions for unleashing the optimizer
+  const int chip_width = arch_->getMaxX().v - arch_->getMinX().v;
+  const int chip_height = arch_->getMaxY().v - arch_->getMinY().v;
+
   mgr_->getLogger()->info(DPL, 906, "Starting two-pass power-aware global swap optimization");
 
   // PASS 1: HPWL Profiling Pass
@@ -121,8 +129,8 @@ void DetailedGlobalSwap::run(DetailedMgr* mgrPtr,
   mgr_->getJournal().undo();
   mgr_->getJournal().clear();  // Clear journal for second pass
   
-  // PASS 2: Budget-Constrained Power Optimization Pass
-  mgr_->getLogger()->info(DPL, 909, "Pass 2: Budget-constrained power optimization");
+  // PASS 2: Iterative Budget-Constrained Power Optimization (4 iterations)
+  mgr_->getLogger()->info(DPL, 909, "Pass 2: Iterative budget-constrained power optimization (4 stages)");
   is_profiling_pass_ = false;
   
   // Re-compute power density map to ensure it's synchronized with restored placement
@@ -131,20 +139,61 @@ void DetailedGlobalSwap::run(DetailedMgr* mgrPtr,
   mgr_->getGrid()->computePowerDensityMap(network_, area_weight, pin_weight);
   mgr_->getLogger()->info(DPL, 918, "Re-computed power density map after state restoration");
   
-  // Calculate adaptive power weight for this pass
+  // Calculate adaptive power weight once for all iterations
   power_weight_ = calculateAdaptivePowerWeight();
   
+  // Define the iterative refinement schedule
+  const std::vector<double> budget_multipliers = {1.50, 1.25, 1.10, 1.04};  // 50%, 25%, 10%, 4%
+  const std::vector<std::string> stage_names = {"Exploratory", "Consolidation", "Fine-tuning", "Final Polish"};
+  
   curr_hpwl = Utility::hpwl(network_, hpwl_x, hpwl_y);
-  for (int p = 1; p <= passes; p++) {
-    last_hpwl = curr_hpwl;
-    globalSwap();
-    curr_hpwl = Utility::hpwl(network_, hpwl_x, hpwl_y);
+  
+  // Iterative refinement loop
+  for (size_t iteration = 0; iteration < budget_multipliers.size(); iteration++) {
+    // Update budget for this iteration
+    budget_hpwl_ = optimal_hpwl * budget_multipliers[iteration];
     
-    mgr_->getLogger()->info(DPL, 331, "Power optimization pass {:d}; hpwl is {:.6e}.", p, (double) curr_hpwl);
-    
-    if (last_hpwl == 0 || std::abs(curr_hpwl - last_hpwl) / (double) last_hpwl <= tol) {
-      break;
+    // Set dynamic displacement limits based on iteration stage
+    if (iteration == 0) {
+      // Iteration 1: Unleash the optimizer completely (chip-wide moves allowed)
+      mgr_->setMaxDisplacement(chip_width, chip_height);
+      mgr_->getLogger()->info(DPL, 921, "Unleashing optimizer: max displacement set to chip dimensions ({}, {})", 
+                             chip_width, chip_height);
+    } else if (iteration == 1) {
+      // Iteration 2: Very loose but controlled (10x original)
+      mgr_->setMaxDisplacement(orig_disp_x * 10, orig_disp_y * 10);
+      mgr_->getLogger()->info(DPL, 922, "Loosened displacement: set to 10x original ({}, {})", 
+                             orig_disp_x * 10, orig_disp_y * 10);
+    } else {
+      // Iterations 3 & 4: Restore original tight displacement for fine-tuning
+      mgr_->setMaxDisplacement(orig_disp_x, orig_disp_y);
+      mgr_->getLogger()->info(DPL, 923, "Restored tight displacement: set to original ({}, {})", 
+                             orig_disp_x, orig_disp_y);
     }
+    
+    mgr_->getLogger()->info(DPL, 919, "Iteration {}: {} stage - Budget={:.2f} ({:.0f}% of optimal)", 
+                           iteration + 1, stage_names[iteration], budget_hpwl_, 
+                           (budget_multipliers[iteration] - 1.0) * 100.0);
+    
+    // Run optimization passes for this iteration
+    for (int p = 1; p <= passes; p++) {
+      last_hpwl = curr_hpwl;
+      globalSwap();
+      curr_hpwl = Utility::hpwl(network_, hpwl_x, hpwl_y);
+      
+      mgr_->getLogger()->info(DPL, 331, "Power optimization iteration {} pass {:d}; hpwl is {:.6e}.", 
+                             iteration + 1, p, (double) curr_hpwl);
+      
+      if (last_hpwl == 0 || std::abs(curr_hpwl - last_hpwl) / (double) last_hpwl <= tol) {
+        break;
+      }
+    }
+    
+    // Report iteration results
+    double iteration_improvement = ((init_hpwl - curr_hpwl) / (double) init_hpwl) * 100.0;
+    double budget_utilization = ((curr_hpwl - optimal_hpwl) / (budget_hpwl_ - optimal_hpwl)) * 100.0;
+    mgr_->getLogger()->info(DPL, 920, "Iteration {} complete: HPWL={:.6e}, improvement={:.2f}%, budget utilization={:.1f}%", 
+                           iteration + 1, (double) curr_hpwl, iteration_improvement, budget_utilization);
   }
   
   // Final reporting
@@ -155,6 +204,11 @@ void DetailedGlobalSwap::run(DetailedMgr* mgrPtr,
                           "Two-pass optimization complete: "
                           "final HPWL={:.6e}, improvement={:.2f}%, budget utilization={:.1f}%",
                           (double) curr_hpwl, final_improvement, budget_utilization);
+  
+  // Ensure original displacement limits are fully restored
+  mgr_->setMaxDisplacement(orig_disp_x, orig_disp_y);
+  mgr_->getLogger()->info(DPL, 924, "Final restoration: displacement limits restored to original ({}, {})", 
+                         orig_disp_x, orig_disp_y);
 }
 
 //////////////////////////////////////////////////////////////////////////////
@@ -263,6 +317,28 @@ void DetailedGlobalSwap::globalSwap()
       hpwlObj.accept();
       mgr_->acceptMove();
       currHpwl = nextHpwl;
+      
+      // Update power density map for accepted moves (only in power optimization pass)
+      if (!is_profiling_pass_) {
+        const auto& journal = mgr_->getJournal();
+        if (!journal.empty()) {
+          for (const auto& action_ptr : journal) {
+            if (action_ptr->typeId() != JournalActionTypeEnum::MOVE_CELL) {
+              continue;
+            }
+            
+            const MoveCellAction* move_action = static_cast<const MoveCellAction*>(action_ptr.get());
+            Node* moved_cell = move_action->getNode();
+            if (!moved_cell) {
+              continue;
+            }
+            
+            // Remove cell from old location and add to new location
+            mgr_->getGrid()->updatePowerDensity(moved_cell, move_action->getOrigLeft(), move_action->getOrigBottom(), false);
+            mgr_->getGrid()->updatePowerDensity(moved_cell, move_action->getNewLeft(), move_action->getNewBottom(), true);
+          }
+        }
+      }
     } else {
       mgr_->rejectMove();
     }
@@ -533,7 +609,7 @@ bool DetailedGlobalSwap::generate(DetailedMgr* mgr,
 double DetailedGlobalSwap::calculateAdaptivePowerWeight()
 {
   const int num_samples = 150;  // Number of random swaps to sample
-  const double user_knob = 0.9;  // Tuning parameter: how much to prioritize power over HPWL (increased for more aggressive trade-off)
+  const double user_knob = 35.0;  // Tuning parameter: how much to prioritize power over HPWL (increased for extremely aggressive trade-off)
   
   // Get candidate cells for sampling
   std::vector<Node*> candidates = mgr_->getSingleHeightCells();
