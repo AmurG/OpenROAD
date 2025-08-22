@@ -38,6 +38,8 @@ class DetailedGlobalSwap : public DetailedGenerator
   bool calculateEdgeBB(Edge* ed, Node* nd, odb::Rect& bbox);
   bool getRange(Node*, odb::Rect&);
   bool generate(Node* ndi);
+  bool generateWirelengthOptimalMove(Node* ndi);  // Original wirelength-based generator
+  bool generateRandomMove(Node* ndi);             // New random exploration generator
   double calculateAdaptivePowerWeight();  // calculates adaptive power weight
 
   // Standard stuff.
@@ -65,6 +67,7 @@ class DetailedGlobalSwap : public DetailedGenerator
   // Two-pass budget-constrained optimization support
   double budget_hpwl_;
   bool is_profiling_pass_;
+  double tradeoff_;  // 0.0 = pure wirelength opt, 1.0 = full power/wirelength tradeoff
 };
 
 }  // namespace dpl

@@ -68,15 +68,20 @@ void DetailedGlobalSwap::run(DetailedMgr* mgrPtr,
 
   int passes = 1;
   double tol = 0.01;
+  tradeoff_ = 0.2;  // Default: 20% exploration, 80% wirelength optimization
+  
   for (size_t i = 1; i < args.size(); i++) {
     if (args[i] == "-p" && i + 1 < args.size()) {
       passes = std::atoi(args[++i].c_str());
     } else if (args[i] == "-t" && i + 1 < args.size()) {
       tol = std::atof(args[++i].c_str());
+    } else if (args[i] == "-x" && i + 1 < args.size()) {
+      tradeoff_ = std::atof(args[++i].c_str());
     }
   }
   passes = std::max(passes, 1);
   tol = std::max(tol, 0.01);
+  tradeoff_ = std::max(0.0, std::min(1.0, tradeoff_));  // Clamp to [0.0, 1.0]
 
   uint64_t hpwl_x, hpwl_y;
   int64_t init_hpwl = Utility::hpwl(network_, hpwl_x, hpwl_y);
@@ -92,7 +97,7 @@ void DetailedGlobalSwap::run(DetailedMgr* mgrPtr,
   const int chip_width = arch_->getMaxX().v - arch_->getMinX().v;
   const int chip_height = arch_->getMaxY().v - arch_->getMinY().v;
 
-  mgr_->getLogger()->info(DPL, 906, "Starting two-pass power-aware global swap optimization");
+  mgr_->getLogger()->info(DPL, 906, "Starting two-pass power-aware global swap optimization (tradeoff={:.1f})", tradeoff_);
 
   // PASS 1: HPWL Profiling Pass
   mgr_->getLogger()->info(DPL, 907, "Pass 1: HPWL profiling to determine budget");
@@ -252,8 +257,21 @@ void DetailedGlobalSwap::globalSwap()
   
   // Consider each candidate cell once.
   for (auto ndi : candidates) {
-    if (!generate(ndi)) {
-      continue;
+    // Hybrid move generation: Smart Swap logic
+    bool move_generated = false;
+    
+    // Phase 1: Try wirelength-optimal move (unless we decide to override with exploration)
+    if (mgr_->getRandom(1000) >= static_cast<int>(tradeoff_ * 1000)) {
+      move_generated = generateWirelengthOptimalMove(ndi);
+    }
+    
+    // Phase 2: If no move generated OR we decided to override, try random exploration move
+    if (!move_generated) {
+      move_generated = generateRandomMove(ndi);
+    }
+    
+    if (!move_generated) {
+      continue;  // No valid move found with either generator
     }
 
     // Calculate HPWL delta
@@ -464,7 +482,7 @@ bool DetailedGlobalSwap::calculateEdgeBB(Edge* ed, Node* nd, odb::Rect& bbox)
 }
 ////////////////////////////////////////////////////////////////////////////////
 ////////////////////////////////////////////////////////////////////////////////
-bool DetailedGlobalSwap::generate(Node* ndi)
+bool DetailedGlobalSwap::generateWirelengthOptimalMove(Node* ndi)
 {
   double yi = ndi->getBottom().v + 0.5 * ndi->getHeight().v;
   double xi = ndi->getLeft().v + 0.5 * ndi->getWidth().v;
@@ -550,6 +568,93 @@ bool DetailedGlobalSwap::generate(Node* ndi)
     return true;
   }
   return false;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+////////////////////////////////////////////////////////////////////////////////
+bool DetailedGlobalSwap::generateRandomMove(Node* ndi)
+{
+  // Generate a random move within the current displacement constraints
+  // This is for exploration and power optimization purposes
+  
+  if (mgr_->getNumReverseCellToSegs(ndi->getId()) != 1) {
+    return false;
+  }
+  int si = mgr_->getReverseCellToSegs(ndi->getId())[0]->getSegId();
+
+  // Get current displacement limits
+  int dispX, dispY;
+  mgr_->getMaxDisplacement(dispX, dispY);
+  
+  // Define the search area around the current cell position
+  DbuX curr_x = ndi->getLeft();
+  DbuY curr_y = ndi->getBottom();
+  
+  DbuX min_x = std::max(arch_->getMinX(), curr_x - dispX);
+  DbuX max_x = std::min(arch_->getMaxX(), curr_x + dispX);
+  DbuY min_y = std::max(arch_->getMinY(), curr_y - dispY);
+  DbuY max_y = std::min(arch_->getMaxY(), curr_y + dispY);
+  
+  // Try up to 10 random locations within the displacement area
+  const int max_attempts = 10;
+  for (int attempt = 0; attempt < max_attempts; attempt++) {
+    // Generate random coordinates within the allowed displacement area
+    DbuX rand_x{min_x.v + mgr_->getRandom(max_x.v - min_x.v + 1)};
+    DbuY rand_y{min_y.v + mgr_->getRandom(max_y.v - min_y.v + 1)};
+    
+    // Find the appropriate row and segment for this random location
+    int rj = arch_->find_closest_row(rand_y);
+    rand_y = DbuY{arch_->getRow(rj)->getBottom()};  // Row alignment
+    
+    int sj = -1;
+    for (int s = 0; s < mgr_->getNumSegsInRow(rj); s++) {
+      DetailedSeg* segPtr = mgr_->getSegsInRow(rj)[s];
+      if (rand_x >= segPtr->getMinX() && rand_x <= segPtr->getMaxX()) {
+        sj = segPtr->getSegId();
+        break;
+      }
+    }
+    
+    if (sj == -1) {
+      continue;  // Invalid segment, try another random location
+    }
+    
+    if (ndi->getGroupId() != mgr_->getSegment(sj)->getRegId()) {
+      continue;  // Wrong region, try another location
+    }
+    
+    // Try to execute the move/swap to this random location
+    if (mgr_->tryMove(ndi, curr_x, curr_y, si, rand_x, rand_y, sj)) {
+      ++moves_;
+      return true;
+    }
+    if (mgr_->trySwap(ndi, curr_x, curr_y, si, rand_x, rand_y, sj)) {
+      ++swaps_;
+      return true;
+    }
+  }
+  
+  return false;  // Could not find a valid random move after max_attempts
+}
+
+////////////////////////////////////////////////////////////////////////////////
+////////////////////////////////////////////////////////////////////////////////
+bool DetailedGlobalSwap::generate(Node* ndi)
+{
+  // Hybrid move generation: Smart Swap logic
+  bool move_generated = false;
+  
+  // Phase 1: Try wirelength-optimal move (unless we decide to override with exploration)
+  if (mgr_->getRandom(1000) >= static_cast<int>(tradeoff_ * 1000)) {
+    move_generated = generateWirelengthOptimalMove(ndi);
+  }
+  
+  // Phase 2: If no move generated OR we decided to override, try random exploration move
+  if (!move_generated) {
+    move_generated = generateRandomMove(ndi);
+  }
+  
+  return move_generated;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
