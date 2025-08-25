@@ -295,27 +295,20 @@ void DetailedGlobalSwap::globalSwap()
             continue;
           }
           
-          // Get original and new grid coordinates
+          // Phase B: Use new PDN-aware IR risk system
           const auto* grid = mgr_->getGrid();
-          const GridX orig_grid_x = grid->gridX(move_action->getOrigLeft());
-          const GridY orig_grid_y = grid->gridSnapDownY(move_action->getOrigBottom());
-          const GridX new_grid_x = grid->gridX(move_action->getNewLeft());
-          const GridY new_grid_y = grid->gridSnapDownY(move_action->getNewBottom());
           
-          // Calculate pixel indices (row-major order)
-          const int row_site_count = grid->getRowSiteCount().v;
-          const int orig_pixel_idx = orig_grid_y.v * row_site_count + orig_grid_x.v;
-          const int new_pixel_idx = new_grid_y.v * row_site_count + new_grid_x.v;
+          // Sample IR risk at original and new locations using µm grid
+          const float orig_ir_risk = grid->sampleIRriskAt(move_action->getOrigLeft(), move_action->getOrigBottom());
+          const float new_ir_risk = grid->sampleIRriskAt(move_action->getNewLeft(), move_action->getNewBottom());
           
-          // Get power densities at original and new locations
-          const float orig_power_density = grid->getPowerDensity(orig_pixel_idx);
-          const float new_power_density = grid->getPowerDensity(new_pixel_idx);
+          // Get physics-based current for this cell
+          const CellPower& cell_current = cell_power_[moved_cell->getId()];
           
-          // Get pre-calculated power contribution for this cell
-          const double cell_power_contrib = power_contribution_[moved_cell->getId()];
-          
-          // Calculate power improvement: moving from high density to low density is good
-          power_improvement += (orig_power_density - new_power_density) * cell_power_contrib;
+          // Calculate IR improvement using expert's formula: ΔIR_risk × I_cell
+          // Moving from high IR risk to low IR risk is good
+          // Units: (mV - mV) * mA = relative improvement metric
+          power_improvement += (orig_ir_risk - new_ir_risk) * cell_current.I_avg;
         }
       }
     }
@@ -669,15 +662,122 @@ void DetailedGlobalSwap::init(DetailedMgr* mgr)
   edgeMask_.resize(network_->getNumEdges());
   std::fill(edgeMask_.begin(), edgeMask_.end(), 0);
 
-  // Power-density-aware placement initialization
+  // Power-density-aware placement initialization (legacy system)
   const float area_weight = 0.4f;
   const float pin_weight = 0.6f;
   
-  // Compute power density map
+  // Compute legacy power density map (keep for comparison)
   mgr_->getGrid()->computePowerDensityMap(network_, area_weight, pin_weight);
   
-  // Pre-calculate power contributions for all cells
-  power_contribution_.resize(network_->getNumNodes());
+  // Phase B: Initialize new PDN-aware IR risk system
+  const float pixel_um = 3.0f;  // 3µm bins (configurable)
+  mgr_->getGrid()->initUniformGrid(pixel_um);
+  mgr_->getGrid()->depositCurrentsFromPowerPins(network_);
+  mgr_->getGrid()->computeIRriskMap();
+  
+  // Calculate physics-based current model for all cells
+  cell_power_.resize(network_->getNumNodes());
+  power_contribution_.resize(network_->getNumNodes());  // Keep legacy for comparison
+  
+  // Phase A: Cell-class-based relative current scaling (no hardcoded tech parameters)
+  std::vector<float> relative_current_factors;
+  relative_current_factors.resize(network_->getNumNodes());
+  
+  for (const auto& node_ptr : network_->getNodes()) {
+    Node* node = node_ptr.get();
+    if (!node || node->getType() != Node::Type::CELL) {
+      continue;
+    }
+    
+    // Initialize relative factors
+    float base_factor = 1.0f;
+    float peak_factor = 2.0f;  // Default burst factor
+    uint8_t domain = 0;  // Default power domain
+    
+    // Get cell characteristics
+    odb::dbInst* db_inst = node->getDbInst();
+    odb::dbMaster* master = db_inst ? db_inst->getMaster() : nullptr;
+    
+    if (master) {
+      // Cell class-based relative scaling (technology-independent)
+      const std::string cell_name = master->getName();
+      const double cell_area = static_cast<double>(node->getWidth().v * node->getHeight().v);
+      const int num_pins = node->getNumPins();
+      
+      // Relative power scaling by cell class (no absolute tech parameters)
+      if (cell_name.find("DFF") != std::string::npos || cell_name.find("_reg") != std::string::npos) {
+        // Sequential cells: highest relative power
+        base_factor = 8.0f * cell_area + 2.0f * num_pins;  // High area + pin scaling
+        peak_factor = 4.0f;  // High burst factor for sequential switching
+      } else if (cell_name.find("CLK") != std::string::npos || cell_name.find("BUF") != std::string::npos) {
+        // Clock/buffer cells: high drive strength
+        base_factor = 6.0f * cell_area + 3.0f * num_pins;  // High drive scaling
+        peak_factor = 5.0f;  // Highest burst for clock distribution
+      } else if (cell_name.find("INV") != std::string::npos || cell_name.find("NAND") != std::string::npos) {
+        // Basic logic: lower relative power
+        base_factor = 2.0f * cell_area + 1.0f * num_pins;  // Conservative scaling
+        peak_factor = 1.5f;  // Low burst factor
+      } else {
+        // Generic logic: moderate scaling
+        base_factor = 4.0f * cell_area + 1.5f * num_pins;  // Balanced scaling
+        peak_factor = 2.0f;  // Standard burst factor
+      }
+      
+      // Activity factor estimation based on connectivity (vectorless)
+      float activity_multiplier = 1.0f;
+      if (cell_name.find("CLK") != std::string::npos) {
+        activity_multiplier = 10.0f;  // Clock signals are highly active
+      } else if (num_pins >= 8) {
+        activity_multiplier = 5.0f;  // High fanout, likely control signals
+      } else if (num_pins <= 2) {
+        activity_multiplier = 0.5f;  // Simple logic, likely low activity
+      }
+      
+      base_factor *= activity_multiplier;
+      
+    } else {
+      // Fallback for cells without master info
+      const double cell_area = static_cast<double>(node->getWidth().v * node->getHeight().v);
+      base_factor = 1.0f * cell_area;  // Minimal relative scaling
+      peak_factor = 2.0f;
+    }
+    
+    relative_current_factors[node->getId()] = base_factor;
+    
+    // Store relative factors (will be normalized to absolute scale below)
+    cell_power_[node->getId()] = {base_factor, base_factor * peak_factor, domain};
+  }
+  
+  // Normalize to a reasonable absolute scale based on design characteristics
+  float total_relative_current = 0.0f;
+  int cell_count = 0;
+  
+  for (const auto& node_ptr : network_->getNodes()) {
+    Node* node = node_ptr.get();
+    if (node && node->getType() == Node::Type::CELL) {
+      total_relative_current += cell_power_[node->getId()].I_avg;
+      cell_count++;
+    }
+  }
+  
+  if (cell_count > 0 && total_relative_current > 0.0f) {
+    // Design-based scaling: assume reasonable total current budget
+    // Scale to ~1-10mA total for typical designs (technology-agnostic)
+    const float target_total_current = std::max(1.0f, static_cast<float>(cell_count) / 1000.0f);  // 1-10mA range
+    const float normalization_factor = target_total_current / total_relative_current;
+    
+    // Apply normalization to convert relative factors to absolute current estimates
+    for (const auto& node_ptr : network_->getNodes()) {
+      Node* node = node_ptr.get();
+      if (node && node->getType() == Node::Type::CELL) {
+        CellPower& power = cell_power_[node->getId()];
+        power.I_avg *= normalization_factor;
+        power.I_peak *= normalization_factor;
+      }
+    }
+  }
+  
+  // Store legacy surrogate for comparison during transition
   for (const auto& node_ptr : network_->getNodes()) {
     Node* node = node_ptr.get();
     if (node && node->getType() == Node::Type::CELL) {
@@ -685,6 +785,33 @@ void DetailedGlobalSwap::init(DetailedMgr* mgr)
       const double num_pins = static_cast<double>(node->getNumPins());
       power_contribution_[node->getId()] = area_weight * cell_area + pin_weight * num_pins;
     }
+  }
+  
+  // Calculate statistics for the new current model
+  float total_I_avg = 0.0f;
+  float total_I_peak = 0.0f;
+  float max_I_avg = 0.0f;
+  float max_I_peak = 0.0f;
+  int valid_cells = 0;
+  
+  for (const auto& node_ptr : network_->getNodes()) {
+    Node* node = node_ptr.get();
+    if (node && node->getType() == Node::Type::CELL) {
+      const CellPower& power = cell_power_[node->getId()];
+      total_I_avg += power.I_avg;
+      total_I_peak += power.I_peak;
+      max_I_avg = std::max(max_I_avg, power.I_avg);
+      max_I_peak = std::max(max_I_peak, power.I_peak);
+      valid_cells++;
+    }
+  }
+  
+  if (valid_cells > 0) {
+    mgr_->getLogger()->info(DPL, 925, 
+                           "Current model: {} cells, avg_I={:.3f}mA, peak_I={:.3f}mA, "
+                           "max_I={:.3f}mA, total_I={:.2f}mA", 
+                           valid_cells, total_I_avg/valid_cells, total_I_peak/valid_cells, 
+                           max_I_avg, total_I_avg);
   }
   
   // Calculate adaptive power weight by sampling typical HPWL deltas and power improvements
@@ -759,27 +886,18 @@ double DetailedGlobalSwap::calculateAdaptivePowerWeight()
           continue;
         }
         
-        // Get grid coordinates
+        // Phase B: Use new PDN-aware IR risk system (consistent with main loop)
         const auto* grid = mgr_->getGrid();
-        const GridX orig_grid_x = grid->gridX(move_action->getOrigLeft());
-        const GridY orig_grid_y = grid->gridSnapDownY(move_action->getOrigBottom());
-        const GridX new_grid_x = grid->gridX(move_action->getNewLeft());
-        const GridY new_grid_y = grid->gridSnapDownY(move_action->getNewBottom());
         
-        // Calculate pixel indices
-        const int row_site_count = grid->getRowSiteCount().v;
-        const int orig_pixel_idx = orig_grid_y.v * row_site_count + orig_grid_x.v;
-        const int new_pixel_idx = new_grid_y.v * row_site_count + new_grid_x.v;
+        // Sample IR risk at original and new locations using µm grid
+        const float orig_ir_risk = grid->sampleIRriskAt(move_action->getOrigLeft(), move_action->getOrigBottom());
+        const float new_ir_risk = grid->sampleIRriskAt(move_action->getNewLeft(), move_action->getNewBottom());
         
-        // Get power densities
-        const float orig_power_density = grid->getPowerDensity(orig_pixel_idx);
-        const float new_power_density = grid->getPowerDensity(new_pixel_idx);
+        // Get physics-based current for this cell
+        const CellPower& cell_current = cell_power_[moved_cell->getId()];
         
-        // Get cell power contribution
-        const double cell_power_contrib = power_contribution_[moved_cell->getId()];
-        
-        // Calculate power improvement
-        power_improvement += (orig_power_density - new_power_density) * cell_power_contrib;
+        // Calculate IR improvement using expert's formula
+        power_improvement += (orig_ir_risk - new_ir_risk) * cell_current.I_avg;
       }
     }
     

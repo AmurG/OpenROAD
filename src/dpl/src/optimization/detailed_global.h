@@ -61,7 +61,13 @@ class DetailedGlobalSwap : public DetailedGenerator
   int swaps_;
 
   // Power-density-aware placement support
-  std::vector<double> power_contribution_;
+  struct CellPower {
+    float I_avg;     // Average current in mA
+    float I_peak;    // Peak current in mA (short-window estimate)
+    uint8_t domain;  // Power domain index (for multi-voltage designs)
+  };
+  std::vector<CellPower> cell_power_;       // Physics-based current model
+  std::vector<double> power_contribution_;  // Legacy surrogate (for comparison)
   double power_weight_;
   
   // Two-pass budget-constrained optimization support

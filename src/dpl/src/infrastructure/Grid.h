@@ -146,12 +146,19 @@ class Grid
 
   bool isMultiHeight(dbMaster* master) const;
 
-  // Power-density-aware placement support
+  // Legacy power-density-aware placement support (site/row aligned)
   void computePowerDensityMap(Network* network, float area_weight, float pin_weight);
   void updatePowerDensity(Node* node, DbuX x, DbuY y, bool add);
   float getPowerDensity(int pixel_idx) const { 
     return (pixel_idx >= 0 && pixel_idx < power_density_.size()) ? power_density_[pixel_idx] : 0.0f; 
   }
+  
+  // Phase B: PDN-aware IR risk grid (uniform µm bins)
+  void initUniformGrid(float pixel_um);
+  void depositCurrentsFromPowerPins(Network* network);
+  void computeIRriskMap();
+  void updateCurrentDeposition(Node* node, DbuX x, DbuY y, bool add);
+  float sampleIRriskAt(DbuX x, DbuY y) const;
 
  private:
   void markHopeless(dbBlock* block,
@@ -182,12 +189,22 @@ class Grid
   GridY row_count_{0};
   GridX row_site_count_{0};
 
-  // Power density map for power-aware placement
+  // Legacy power density map (site/row aligned)
   std::vector<float> power_density_;
   std::vector<float> total_area_;      // Raw area data for incremental updates
   std::vector<float> total_pins_;      // Raw pin data for incremental updates
   float area_weight_;                  // Stored for incremental updates
   float pin_weight_;                   // Stored for incremental updates
+  
+  // Phase B: PDN-aware IR risk grid (uniform µm bins)
+  std::vector<float> I_accum_;         // Current accumulation per µm bin (mA)
+  std::vector<float> IR_risk_;         // IR risk per µm bin (mV)
+  std::vector<float> R_eff_;           // Effective resistance to rails per bin
+  float pixel_um_;                     // µm grid bin size
+  int um_grid_width_;                  // Number of µm bins in X direction
+  int um_grid_height_;                 // Number of µm bins in Y direction
+  DbuX um_grid_origin_x_;              // Origin of µm grid in DBU
+  DbuY um_grid_origin_y_;              // Origin of µm grid in DBU
 };
 
 }  // namespace dpl

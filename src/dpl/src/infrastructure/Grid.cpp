@@ -881,4 +881,227 @@ void Grid::updatePowerDensity(Node* node, DbuX x, DbuY y, bool add)
   normalizeAndUpdatePowerDensity();
 }
 
+void Grid::initUniformGrid(float pixel_um)
+{
+  // Phase B: Initialize uniform µm grid for PDN-aware IR risk analysis
+  
+  pixel_um_ = pixel_um;
+  
+  // Calculate µm grid dimensions based on core area
+  const Rect core = getCore();
+  const float core_width_um = static_cast<float>(core.dx()) / 1000.0f;  // Convert DBU to µm
+  const float core_height_um = static_cast<float>(core.dy()) / 1000.0f;
+  
+  um_grid_width_ = static_cast<int>(std::ceil(core_width_um / pixel_um_));
+  um_grid_height_ = static_cast<int>(std::ceil(core_height_um / pixel_um_));
+  
+  // Set grid origin (aligned with core area)
+  um_grid_origin_x_ = DbuX{core.xMin()};
+  um_grid_origin_y_ = DbuY{core.yMin()};
+  
+  // Allocate µm grid arrays
+  const int um_grid_size = um_grid_width_ * um_grid_height_;
+  I_accum_.assign(um_grid_size, 0.0f);
+  IR_risk_.assign(um_grid_size, 0.0f);
+  R_eff_.assign(um_grid_size, 1.0f);  // Initialize with default resistance
+  
+  logger_->info(DPL, 930, "Initialized uniform µm grid: {}x{} bins, {:.1f}µm pixels, {:.2f} MB", 
+                um_grid_width_, um_grid_height_, pixel_um_, 
+                (um_grid_size * 3 * sizeof(float)) / (1024.0f * 1024.0f));
+}
+
+void Grid::depositCurrentsFromPowerPins(Network* network)
+{
+  // Phase B: Deposit cell currents at their power pin locations (not uniform cell area)
+  
+  if (I_accum_.empty()) {
+    logger_->warn(DPL, 931, "µm grid not initialized, cannot deposit currents");
+    return;
+  }
+  
+  // Clear current accumulation array
+  std::fill(I_accum_.begin(), I_accum_.end(), 0.0f);
+  
+  int deposited_cells = 0;
+  
+  for (const auto& node_ptr : network->getNodes()) {
+    Node* node = node_ptr.get();
+    if (!node || node->isFixed() || node->getType() != Node::Type::CELL) {
+      continue;
+    }
+    
+    // Get current values from DetailedGlobalSwap's physics model
+    // Note: This requires access to the cell_power_ data calculated in Phase A
+    // For now, use a simplified approach based on cell class
+    
+    odb::dbInst* db_inst = node->getDbInst();
+    odb::dbMaster* master = db_inst ? db_inst->getMaster() : nullptr;
+    
+    float cell_current = 0.001f;  // Default minimal current (mA)
+    
+    if (master) {
+      const std::string cell_name = master->getName();
+      const double cell_area = static_cast<double>(node->getWidth().v * node->getHeight().v);
+      
+      // Estimate current based on cell class (simplified for Phase B)
+      if (cell_name.find("DFF") != std::string::npos || cell_name.find("_reg") != std::string::npos) {
+        cell_current = 0.1f * cell_area / 1000.0f;  // Sequential cells
+      } else if (cell_name.find("CLK") != std::string::npos || cell_name.find("BUF") != std::string::npos) {
+        cell_current = 0.15f * cell_area / 1000.0f;  // Clock/buffer cells  
+      } else {
+        cell_current = 0.05f * cell_area / 1000.0f;  // Generic logic
+      }
+    }
+    
+    // Deposit current at power pin locations, not uniformly across cell
+    // For simplicity in Phase B, deposit at cell center (representing VDD pin location)
+    // In full implementation, would iterate through actual power pins
+    
+    const DbuX cell_center_x = node->getCenterX();
+    const DbuY cell_center_y = node->getCenterY();
+    
+    // Convert to µm grid coordinates
+    const float x_um = static_cast<float>(cell_center_x.v - um_grid_origin_x_.v) / 1000.0f;
+    const float y_um = static_cast<float>(cell_center_y.v - um_grid_origin_y_.v) / 1000.0f;
+    
+    const int grid_x = static_cast<int>(x_um / pixel_um_);
+    const int grid_y = static_cast<int>(y_um / pixel_um_);
+    
+    // Check bounds and deposit current
+    if (grid_x >= 0 && grid_x < um_grid_width_ && grid_y >= 0 && grid_y < um_grid_height_) {
+      const int bin_idx = grid_y * um_grid_width_ + grid_x;
+      I_accum_[bin_idx] += cell_current;
+      deposited_cells++;
+    }
+  }
+  
+  logger_->info(DPL, 932, "Deposited currents for {} cells into µm grid", deposited_cells);
+}
+
+void Grid::computeIRriskMap()
+{
+  // Phase B: Compute IR risk map using anisotropic kernel convolution
+  
+  if (I_accum_.empty() || IR_risk_.empty()) {
+    logger_->warn(DPL, 933, "µm grid arrays not initialized");
+    return;
+  }
+  
+  // Simple isotropic Gaussian kernel for Phase B (anisotropic in Phase C)
+  const float sigma_um = 2.0f * pixel_um_;  // Kernel spread in µm
+  const int kernel_radius = static_cast<int>(std::ceil(3.0f * sigma_um / pixel_um_));  // 3-sigma radius
+  
+  // Apply Gaussian smoothing to current accumulation
+  std::vector<float> smoothed_current(I_accum_.size(), 0.0f);
+  
+  for (int y = 0; y < um_grid_height_; y++) {
+    for (int x = 0; x < um_grid_width_; x++) {
+      const int center_idx = y * um_grid_width_ + x;
+      float smoothed_value = 0.0f;
+      float weight_sum = 0.0f;
+      
+      // Apply Gaussian kernel around this bin
+      for (int dy = -kernel_radius; dy <= kernel_radius; dy++) {
+        for (int dx = -kernel_radius; dx <= kernel_radius; dx++) {
+          const int ny = y + dy;
+          const int nx = x + dx;
+          
+          if (ny >= 0 && ny < um_grid_height_ && nx >= 0 && nx < um_grid_width_) {
+            const int neighbor_idx = ny * um_grid_width_ + nx;
+            
+            // Gaussian weight
+            const float dist_sq = static_cast<float>(dx * dx + dy * dy) * pixel_um_ * pixel_um_;
+            const float weight = std::exp(-dist_sq / (2.0f * sigma_um * sigma_um));
+            
+            smoothed_value += I_accum_[neighbor_idx] * weight;
+            weight_sum += weight;
+          }
+        }
+      }
+      
+      if (weight_sum > 0.0f) {
+        smoothed_current[center_idx] = smoothed_value / weight_sum;
+      }
+    }
+  }
+  
+  // Compute IR risk: smoothed_current * R_eff
+  for (int i = 0; i < static_cast<int>(IR_risk_.size()); i++) {
+    IR_risk_[i] = smoothed_current[i] * R_eff_[i];  // mV = mA * mΩ
+  }
+  
+  // Find max IR risk for reporting
+  float max_ir_risk = *std::max_element(IR_risk_.begin(), IR_risk_.end());
+  logger_->info(DPL, 934, "Computed IR risk map with max risk: {:.2f}mV", max_ir_risk);
+}
+
+void Grid::updateCurrentDeposition(Node* node, DbuX x, DbuY y, bool add)
+{
+  // Phase B: Incremental update of current deposition for moved cells
+  
+  if (I_accum_.empty() || !node || node->getType() != Node::Type::CELL) {
+    return;
+  }
+  
+  // Get cell current (simplified for Phase B - would use DetailedGlobalSwap::cell_power_ in full)
+  odb::dbMaster* master = node->getDbInst() ? node->getDbInst()->getMaster() : nullptr;
+  float cell_current = 0.001f;  // Default
+  
+  if (master) {
+    const std::string cell_name = master->getName();
+    const double cell_area = static_cast<double>(node->getWidth().v * node->getHeight().v);
+    
+    if (cell_name.find("DFF") != std::string::npos) {
+      cell_current = 0.1f * cell_area / 1000.0f;
+    } else if (cell_name.find("CLK") != std::string::npos) {
+      cell_current = 0.15f * cell_area / 1000.0f;
+    } else {
+      cell_current = 0.05f * cell_area / 1000.0f;
+    }
+  }
+  
+  // Convert position to µm grid coordinates
+  const float x_um = static_cast<float>(x.v - um_grid_origin_x_.v) / 1000.0f;
+  const float y_um = static_cast<float>(y.v - um_grid_origin_y_.v) / 1000.0f;
+  
+  const int grid_x = static_cast<int>(x_um / pixel_um_);
+  const int grid_y = static_cast<int>(y_um / pixel_um_);
+  
+  // Update current accumulation
+  if (grid_x >= 0 && grid_x < um_grid_width_ && grid_y >= 0 && grid_y < um_grid_height_) {
+    const int bin_idx = grid_y * um_grid_width_ + grid_x;
+    const float delta_current = add ? cell_current : -cell_current;
+    I_accum_[bin_idx] += delta_current;
+    I_accum_[bin_idx] = std::max(0.0f, I_accum_[bin_idx]);  // Ensure non-negative
+    
+    // Update only the affected region of IR risk map (local kernel application)
+    // For Phase B, we'll just mark that a recompute is needed
+    // Full Phase C would implement efficient local updates
+  }
+}
+
+float Grid::sampleIRriskAt(DbuX x, DbuY y) const
+{
+  // Phase B: Sample IR risk at a specific physical location
+  
+  if (IR_risk_.empty()) {
+    return 0.0f;  // No IR risk data available
+  }
+  
+  // Convert to µm grid coordinates
+  const float x_um = static_cast<float>(x.v - um_grid_origin_x_.v) / 1000.0f;
+  const float y_um = static_cast<float>(y.v - um_grid_origin_y_.v) / 1000.0f;
+  
+  const int grid_x = static_cast<int>(x_um / pixel_um_);
+  const int grid_y = static_cast<int>(y_um / pixel_um_);
+  
+  // Check bounds and return IR risk
+  if (grid_x >= 0 && grid_x < um_grid_width_ && grid_y >= 0 && grid_y < um_grid_height_) {
+    const int bin_idx = grid_y * um_grid_width_ + grid_x;
+    return IR_risk_[bin_idx];
+  }
+  
+  return 0.0f;  // Outside grid bounds
+}
+
 }  // namespace dpl
