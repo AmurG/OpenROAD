@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <optional>
 #include <string>
@@ -406,6 +407,20 @@ class Resizer : public dbStaState, public dbNetworkObserver
   // Return net slack, if any (indicated by the bool).
   std::optional<Slack> resizeNetSlack(const Net* net);
   std::optional<Slack> resizeNetSlack(const dbNet* db_net);
+  std::vector<odb::dbNet*> criticalPathNets(int top_endpoints,
+                                            Slack slack_threshold);
+  VertexSeq findWorstSlackVertices(int max_count, Slack slack_threshold);
+  odb::dbNet* staToDb(const sta::Net* net) const
+  {
+    return db_network_->staToDb(net);
+  }
+  double setupSlackGuard() const { return setup_slack_guard_; }
+  void setSetupSlackGuard(double guard) { setup_slack_guard_ = guard; }
+  double nonCritSlackBudgetNs() const { return non_critical_slack_budget_ns_; }
+  void setNonCriticalSlackBudget(double budget)
+  {
+    non_critical_slack_budget_ns_ = std::max(0.0, budget);
+  }
 
   ////////////////////////////////////////////////////////////////
   // API for logic resynthesis
@@ -719,6 +734,8 @@ class Resizer : public dbStaState, public dbNetworkObserver
   // Layer RC per wire length indexed by layer->getNumber(), corner->index
   LibertyCellSet dont_use_;
   double max_area_ = 0.0;
+  double setup_slack_guard_ = 5e-11;
+  double non_critical_slack_budget_ns_ = 0.05;
 
   Logger* logger_ = nullptr;
   est::EstimateParasitics* estimate_parasitics_ = nullptr;

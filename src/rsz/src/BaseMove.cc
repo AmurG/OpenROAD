@@ -421,6 +421,7 @@ bool BaseMove::estimatedSlackOK(const SlackEstimatorParams& params)
     // can't do any estimation without a corner
     return false;
   }
+  const double noncrit_budget = resizer_->nonCritSlackBudgetNs();
 
   // Prep for delay calc
   GraphDelayCalc* dcalc = sta_->graphDelayCalc();
@@ -464,6 +465,9 @@ bool BaseMove::estimatedSlackOK(const SlackEstimatorParams& params)
     }
     float old_slack = sta_->pinSlack(pin, resizer_->max_);
     float new_slack = old_slack - delay_degrad + delay_imp;
+    if (old_slack >= 0.0f && new_slack < old_slack - noncrit_budget) {
+      return false;
+    }
     if (fuzzyGreater(old_slack, new_slack)) {
       // clang-format off
       debugPrint(logger_, RSZ, "remove_buffer", 1, "buffer {} is not removed "
@@ -500,6 +504,9 @@ bool BaseMove::estimatedSlackOK(const SlackEstimatorParams& params)
     }
     float old_slack = sta_->pinSlack(side_input_pin, resizer_->max_);
     float new_slack = old_slack - delay_degrad - params.setup_slack_margin;
+    if (old_slack >= 0.0f && new_slack < old_slack - noncrit_budget) {
+      return false;
+    }
     if (new_slack < 0) {
       // clang-format off
       debugPrint(logger_, RSZ, "remove_buffer", 1, "buffer {} is not removed "

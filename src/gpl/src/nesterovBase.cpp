@@ -22,6 +22,7 @@
 #include "fft.h"
 #include "nesterovPlace.h"
 #include "odb/db.h"
+#include "odb/geom.h"
 #include "omp.h"
 #include "placerBase.h"
 #include "utl/Logger.h"
@@ -553,6 +554,14 @@ float Bin::getTargetDensity() const
   return targetDensity_;
 }
 
+float Bin::overflow() const
+{
+  if (targetDensity_ <= 0.0f) {
+    return 0.0f;
+  }
+  return std::max(0.0f, density_ - targetDensity_);
+}
+
 float Bin::electroForceX() const
 {
   return electroForceX_;
@@ -692,6 +701,42 @@ int64_t BinGrid::getOverflowArea() const
 int64_t BinGrid::getOverflowAreaUnscaled() const
 {
   return sumOverflowAreaUnscaled_;
+}
+
+float BinGrid::averageOverflow(const odb::Rect& region) const
+{
+  if (bins_.empty()) {
+    return 0.0f;
+  }
+
+  double sum = 0.0;
+  int count = 0;
+  for (const auto& bin : bins_) {
+    odb::Rect bin_rect(bin.lx(), bin.ly(), bin.ux(), bin.uy());
+    if (!region.intersects(bin_rect)) {
+      continue;
+    }
+    sum += static_cast<double>(bin.overflow());
+    ++count;
+  }
+
+  if (count == 0) {
+    return 0.0f;
+  }
+  return static_cast<float>(sum / count);
+}
+
+float BinGrid::maxOverflow(const odb::Rect& region) const
+{
+  float max_overflow = 0.0f;
+  for (const auto& bin : bins_) {
+    odb::Rect bin_rect(bin.lx(), bin.ly(), bin.ux(), bin.uy());
+    if (!region.intersects(bin_rect)) {
+      continue;
+    }
+    max_overflow = std::max(max_overflow, bin.overflow());
+  }
+  return max_overflow;
 }
 
 static unsigned int roundDownToPowerOfTwo(unsigned int x)
@@ -1453,6 +1498,7 @@ void NesterovBaseCommon::updateDbGCells()
     db_cbk_->addOwner(pbc_->db()->getChip()->getBlock());
   }
 }
+
 
 int64_t NesterovBaseCommon::getHpwl()
 {

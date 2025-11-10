@@ -14,6 +14,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <queue>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -56,6 +57,7 @@
 #include "sta/GraphClass.hh"
 #include "sta/GraphDelayCalc.hh"
 #include "sta/InputDrive.hh"
+#include "sta/PathExpanded.hh"
 #include "sta/LeakagePower.hh"
 #include "sta/Liberty.hh"
 #include "sta/LibertyClass.hh"
@@ -2743,6 +2745,124 @@ std::optional<Slack> Resizer::resizeNetSlack(const dbNet* db_net)
   return resizeNetSlack(net);
 }
 
+VertexSeq Resizer::findWorstSlackVertices(int max_count, Slack slack_threshold)
+{
+  VertexSeq result;
+  if (max_count <= 0) {
+    return result;
+  }
+
+  sta_->ensureLevelized();
+  graph_ = sta_->graph();
+
+  struct Candidate
+  {
+    Vertex* vertex;
+    Slack slack;
+  };
+
+  auto cmp = [](const Candidate& lhs, const Candidate& rhs) {
+    return lhs.slack > rhs.slack;
+  };
+
+  std::priority_queue<Candidate, std::vector<Candidate>, decltype(cmp)> heap(
+      cmp);
+
+  const auto* endpoints = sta_->endpoints();
+  if (endpoints == nullptr) {
+    return result;
+  }
+
+  for (Vertex* vertex : *endpoints) {
+    const Pin* pin = vertex->pin();
+    if (pin == nullptr || !network_->isLoad(pin)) {
+      continue;
+    }
+    const Slack slack = sta_->vertexSlack(vertex, max_);
+    if (slack == INF) {
+      continue;
+    }
+    if (slack_threshold < slack) {
+      continue;
+    }
+    if (heap.size() < static_cast<size_t>(max_count)) {
+      heap.push({vertex, slack});
+    } else if (slack < heap.top().slack) {
+      heap.pop();
+      heap.push({vertex, slack});
+    }
+  }
+
+  result.reserve(heap.size());
+  while (!heap.empty()) {
+    result.push_back(heap.top().vertex);
+    heap.pop();
+  }
+
+  std::sort(result.begin(),
+            result.end(),
+            [this](Vertex* lhs, Vertex* rhs) {
+              return sta_->vertexSlack(lhs, max_)
+                     < sta_->vertexSlack(rhs, max_);
+            });
+
+  return result;
+}
+
+std::vector<odb::dbNet*> Resizer::criticalPathNets(int top_endpoints,
+                                                   Slack slack_threshold)
+{
+  std::vector<odb::dbNet*> nets;
+  if (top_endpoints <= 0) {
+    return nets;
+  }
+
+  sta_->ensureLevelized();
+  graph_ = sta_->graph();
+
+  VertexSeq endpoints = findWorstSlackVertices(top_endpoints, slack_threshold);
+  if (endpoints.empty()) {
+    return nets;
+  }
+
+  std::unordered_set<odb::dbNet*> unique_nets;
+  unique_nets.reserve(endpoints.size() * 4);
+
+  for (Vertex* endpoint : endpoints) {
+    const Path* path = sta_->vertexWorstSlackPath(endpoint, max_);
+    if (path == nullptr) {
+      continue;
+    }
+    PathExpanded expanded(path, sta_);
+    const size_t start_index = expanded.startIndex();
+    for (size_t idx = start_index + 1; idx < expanded.size(); ++idx) {
+      const Path* step = expanded.path(idx);
+      const Pin* pin = step->pin(sta_);
+      if (pin == nullptr) {
+        continue;
+      }
+      Net* sta_net = network_->net(pin);
+      if (sta_net == nullptr) {
+        continue;
+      }
+      if (db_network_->isSpecial(sta_net) || sta_->isClock(pin)) {
+        continue;
+      }
+      odb::dbNet* db_net = db_network_->staToDb(sta_net);
+      if (db_net == nullptr) {
+        continue;
+      }
+      unique_nets.insert(db_net);
+    }
+  }
+
+  nets.reserve(unique_nets.size());
+  for (odb::dbNet* db_net : unique_nets) {
+    nets.push_back(db_net);
+  }
+  return nets;
+}
+
 ////////////////////////////////////////////////////////////////
 
 // API for logic resynthesis
@@ -4404,7 +4524,8 @@ bool Resizer::repairSetup(double setup_margin,
              == est::ParasiticsSrc::detailed_routing) {
     opendp_->initMacrosAndGrid();
   }
-  return repair_setup_->repairSetup(setup_margin,
+  const double guard_margin = std::max(setup_margin, setup_slack_guard_);
+  return repair_setup_->repairSetup(guard_margin,
                                     repair_tns_end_percent,
                                     max_passes,
                                     max_iterations,
